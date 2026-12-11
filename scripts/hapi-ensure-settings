@@ -1,0 +1,706 @@
+#!/usr/bin/env python3
+"""Ensure Claude global permissions prevent cross-session/prompt stalls and prune dead cc-socks."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import datetime
+import fcntl
+import glob
+import json
+import os
+import pathlib
+import re
+import signal
+import sqlite3
+import subprocess
+import tempfile
+import time
+
+_DERIVED_KNOWN_SLUGS = tuple(s.strip().lower() for s in os.environ.get("HAPI_DERIVED_SLUGS", "").split(",") if s.strip())
+_TAIL_READ_BYTES = 131072
+
+
+def is_derived_session_name(
+    name: str | None,
+    cwd: str | None = None,
+    name_source: str | None = None,
+) -> bool:
+    """Return True if `name` is Claude's auto-derived `<repo>-<2hex>` placeholder."""
+    if not name or not isinstance(name, str):
+        return False
+    val = name.strip()
+    if not val:
+        return False
+    if name_source == "derived":
+        return True
+    low = val.lower()
+    if cwd:
+        base = pathlib.Path(cwd).name.lower()
+        slug = re.sub(r"[^a-z0-9]+", "", base)
+        if base and re.fullmatch(rf"{re.escape(base)}-[0-9a-f]{{2}}", low):
+            return True
+        if slug and re.fullmatch(rf"{re.escape(slug)}-[0-9a-f]{{2}}", low):
+            return True
+    return any(re.fullmatch(rf"{slug}-[0-9a-f]{{2}}", low) for slug in _DERIVED_KNOWN_SLUGS)
+
+
+def find_claude_jsonl(
+    claude_sid: str,
+    claude_projects: pathlib.Path | None = None,
+) -> pathlib.Path | None:
+    if not claude_sid:
+        return None
+    base = claude_projects or (pathlib.Path.home() / ".claude" / "projects")
+    matches = glob.glob(str(base / "*" / f"{claude_sid}.jsonl"))
+    if not matches:
+        return None
+    return max((pathlib.Path(m) for m in matches), key=lambda p: p.stat().st_mtime)
+
+
+def _read_custom_title_json(jsonl_path: pathlib.Path, claude_sid: str) -> tuple[str | None, float]:
+    ct_path = jsonl_path.parent / claude_sid / "custom-title.json"
+    if not ct_path.is_file():
+        return (None, 0.0)
+    try:
+        st = ct_path.stat()
+        d = json.loads(ct_path.read_text(encoding="utf-8"))
+        t = d.get("customTitle")
+        if isinstance(t, str) and t.strip():
+            return (t.strip(), float(st.st_mtime))
+    except Exception:
+        pass
+    return (None, 0.0)
+
+
+def _write_custom_title_json(jsonl_path: pathlib.Path, claude_sid: str, title: str) -> bool:
+    ct_path = jsonl_path.parent / claude_sid / "custom-title.json"
+    existing, _ = _read_custom_title_json(jsonl_path, claude_sid)
+    if existing == title:
+        return False
+    ct_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "customTitle": title,
+        "by": "user",
+        "at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
+    }
+    fd, tmp = tempfile.mkstemp(prefix=".custom-title-", dir=str(ct_path.parent))
+    try:
+        os.chmod(fd, 0o644)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
+        os.replace(tmp, ct_path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return True
+
+
+def read_jsonl_title_state(jsonl_path: pathlib.Path) -> tuple[str | None, str | None]:
+    """Return `(last_custom_title, last_agent_name)` reading only the tail when sufficient."""
+    if not jsonl_path.is_file():
+        return (None, None)
+
+    def _scan_lines(lines_iter) -> tuple[str | None, str | None]:
+        ct: str | None = None
+        an: str | None = None
+        for raw in lines_iter:
+            if b'"custom-title"' not in raw and b'"agent-name"' not in raw:
+                continue
+            try:
+                d = json.loads(raw.decode("utf-8", "replace"))
+            except Exception:
+                continue
+            t = d.get("type")
+            if t == "custom-title":
+                val = d.get("customTitle")
+                if isinstance(val, str) and val.strip():
+                    ct = val.strip()
+            elif t == "agent-name":
+                val = d.get("agentName")
+                if isinstance(val, str) and val.strip():
+                    an = val.strip()
+        return (ct, an)
+
+    try:
+        size = jsonl_path.stat().st_size
+        with jsonl_path.open("rb") as f:
+            if size > _TAIL_READ_BYTES:
+                f.seek(size - _TAIL_READ_BYTES)
+                chunk = f.read().splitlines()
+                if chunk:
+                    chunk = chunk[1:]
+                ct_tail, an_tail = _scan_lines(chunk)
+                if ct_tail is not None and an_tail is not None:
+                    return (ct_tail, an_tail)
+                f.seek(0)
+                return _scan_lines(f)
+            return _scan_lines(f)
+    except OSError:
+        return (None, None)
+
+
+def load_hapi_db_titles(
+    hapi_db: pathlib.Path | None = None,
+) -> dict[str, tuple[str, bool, float, str]]:
+    """Return `{claude_sid: (name, title_locked, updated_sec, cwd)}` from HAPI DB."""
+    db_path = hapi_db or (pathlib.Path.home() / ".hapi" / "hapi.db")
+    if not db_path.is_file():
+        return {}
+    out: dict[str, tuple[str, bool, float, str]] = {}
+    conn: sqlite3.Connection | None = None
+    try:
+        try:
+            conn = sqlite3.connect(str(db_path), timeout=3.0)
+            conn.execute("PRAGMA query_only = ON")
+        except sqlite3.Error:
+            if conn is not None:
+                conn.close()
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3.0)
+        rows = conn.execute(
+            "SELECT metadata, updated_at FROM sessions ORDER BY updated_at DESC"
+        ).fetchall()
+    except Exception:
+        return {}
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    for raw_meta, updated_at in rows:
+        if not raw_meta:
+            continue
+        try:
+            m = json.loads(raw_meta)
+        except Exception:
+            continue
+        name = m.get("name") or (m.get("summary") or {}).get("text")
+        if not isinstance(name, str) or not name.strip():
+            continue
+        name = name.strip()
+        cwd = str(m.get("path") or "")
+        locked = bool(m.get("titleLocked"))
+        if is_derived_session_name(name, cwd=cwd):
+            continue
+        updated_sec = float(updated_at or 0) / 1000.0
+        for key in ("agentSessionId", "claudeSessionId"):
+            csid = m.get(key)
+            if not isinstance(csid, str) or not csid.strip():
+                continue
+            csid = csid.strip()
+            prev = out.get(csid)
+            if prev is None or (locked and not prev[1]):
+                out[csid] = (name, locked, updated_sec, cwd)
+    return out
+
+
+def load_boot_resume_titles(
+    boot_resume_path: pathlib.Path | None = None,
+) -> dict[str, str]:
+    path = boot_resume_path or (pathlib.Path.home() / ".hapi" / "boot-resume-sessions.json")
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    out: dict[str, str] = {}
+    for item in data.get("sessions") or []:
+        if not isinstance(item, dict):
+            continue
+        csid = item.get("claude_sid")
+        title = item.get("title")
+        cwd = item.get("cwd")
+        if (
+            isinstance(csid, str)
+            and csid.strip()
+            and isinstance(title, str)
+            and title.strip()
+            and not is_derived_session_name(title, cwd=str(cwd or ""))
+        ):
+            out[csid.strip()] = title.strip()
+    return out
+
+
+@contextlib.contextmanager
+def _with_title_lock(claude_sid: str, locks_dir: pathlib.Path | None = None):
+    ldir = locks_dir or (pathlib.Path.home() / ".hapi" / "locks")
+    ldir.mkdir(parents=True, exist_ok=True)
+    lock_path = ldir / f"title-{claude_sid}.lock"
+    with lock_path.open("w", encoding="utf-8") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        yield
+
+
+def _append_jsonl_records(jsonl_path: pathlib.Path, records: list[dict]) -> None:
+    if not records:
+        return
+    needs_nl = False
+    try:
+        size = jsonl_path.stat().st_size
+        if size > 0:
+            with jsonl_path.open("rb") as rf:
+                rf.seek(size - 1)
+                needs_nl = rf.read(1) != b"\n"
+    except OSError:
+        return
+    payload = "".join(
+        json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n"
+        for rec in records
+    )
+    if needs_nl:
+        payload = "\n" + payload
+    fd = os.open(str(jsonl_path), os.O_WRONLY | os.O_APPEND)
+    try:
+        os.write(fd, payload.encode("utf-8"))
+    finally:
+        os.close(fd)
+
+
+def resolve_canonical_title(
+    preferred_title: str | None,
+    ct_json_info: tuple[str | None, float],
+    jsonl_ct: str | None,
+    jsonl_an: str | None,
+    db_info: tuple[str, bool, float, str] | None,
+    boot_title: str | None,
+    cwd: str | None = None,
+) -> str | None:
+    def _clean(val: str | None) -> str | None:
+        if not val or not isinstance(val, str):
+            return None
+        s = val.strip()
+        if not s or is_derived_session_name(s, cwd=cwd):
+            return None
+        return s
+
+    pref = _clean(preferred_title)
+    if pref:
+        return pref
+
+    ct_json, ct_mtime = ct_json_info
+    ct_json_clean = _clean(ct_json)
+    jsonl_ct_clean = _clean(jsonl_ct)
+    jsonl_an_clean = _clean(jsonl_an)
+    boot_clean = _clean(boot_title)
+
+    if db_info:
+        db_name, db_locked, db_updated_sec, db_cwd = db_info
+        db_clean = db_name if not is_derived_session_name(db_name, cwd=cwd or db_cwd) else None
+        if db_clean and db_locked and (ct_json_clean is None or db_updated_sec > ct_mtime + 2.0):
+            return db_clean
+    else:
+        db_clean = None
+
+    return ct_json_clean or jsonl_ct_clean or db_clean or boot_clean or jsonl_an_clean
+
+
+def sync_session_title(
+    claude_sid: str,
+    *,
+    preferred_title: str | None = None,
+    jsonl_path: pathlib.Path | None = None,
+    claude_projects: pathlib.Path | None = None,
+    locks_dir: pathlib.Path | None = None,
+    db_titles: dict[str, tuple[str, bool, float, str]] | None = None,
+    boot_titles: dict[str, str] | None = None,
+    cwd: str | None = None,
+) -> str | None:
+    """Ensure `<sid>.jsonl` has matching `custom-title` + `agent-name` and `custom-title.json`."""
+    if not claude_sid or not re.fullmatch(r"[0-9a-fA-F-]{8,64}", claude_sid):
+        return None
+    with _with_title_lock(claude_sid, locks_dir=locks_dir):
+        jpath = jsonl_path or find_claude_jsonl(claude_sid, claude_projects=claude_projects)
+        if jpath is None or not jpath.is_file():
+            return None
+
+        ct_json_info = _read_custom_title_json(jpath, claude_sid)
+        jsonl_ct, jsonl_an = read_jsonl_title_state(jpath)
+        db_info = (db_titles or {}).get(claude_sid)
+        boot_title = (boot_titles or {}).get(claude_sid)
+
+        canonical = resolve_canonical_title(
+            preferred_title,
+            ct_json_info,
+            jsonl_ct,
+            jsonl_an,
+            db_info,
+            boot_title,
+            cwd=cwd or (db_info[3] if db_info else None),
+        )
+        if not canonical:
+            return None
+
+        to_append: list[dict] = []
+        if jsonl_ct != canonical:
+            to_append.append({"type": "custom-title", "customTitle": canonical, "sessionId": claude_sid})
+        if jsonl_an != canonical:
+            to_append.append({"type": "agent-name", "agentName": canonical, "sessionId": claude_sid})
+        if to_append:
+            _append_jsonl_records(jpath, to_append)
+
+        _write_custom_title_json(jpath, claude_sid, canonical)
+        return canonical
+
+
+def sync_active_session_titles(
+    extra_sids: list[str] | None = None,
+    *,
+    claude_projects: pathlib.Path | None = None,
+    claude_sessions: pathlib.Path | None = None,
+    hapi_db: pathlib.Path | None = None,
+    boot_resume_path: pathlib.Path | None = None,
+    locks_dir: pathlib.Path | None = None,
+) -> dict[str, str]:
+    """Sync `agent-name` and `custom-title.json` for active, booting, and explicitly listed sessions."""
+    sess_dir = claude_sessions or (pathlib.Path.home() / ".claude" / "sessions")
+    db_titles = load_hapi_db_titles(hapi_db)
+    boot_titles = load_boot_resume_titles(boot_resume_path)
+
+    cwd_by_sid: dict[str, str] = {}
+    candidate_sids: list[str] = []
+    seen: set[str] = set()
+
+    def _add(sid: str | None, cwd: str | None = None) -> None:
+        if not sid or not isinstance(sid, str):
+            return
+        s = sid.strip()
+        if not s:
+            return
+        if cwd and s not in cwd_by_sid:
+            cwd_by_sid[s] = cwd
+        if s not in seen:
+            seen.add(s)
+            candidate_sids.append(s)
+
+    for sid in extra_sids or []:
+        _add(sid)
+
+    if sess_dir.is_dir():
+        for p in sess_dir.glob("*.json"):
+            try:
+                d = json.loads(p.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            _add(d.get("sessionId"), d.get("cwd"))
+
+    for sid in boot_titles:
+        _add(sid)
+
+    synced: dict[str, str] = {}
+    for sid in candidate_sids:
+        res = sync_session_title(
+            sid,
+            claude_projects=claude_projects,
+            locks_dir=locks_dir,
+            db_titles=db_titles,
+            boot_titles=boot_titles,
+            cwd=cwd_by_sid.get(sid),
+        )
+        if res:
+            synced[sid] = res
+    return synced
+
+
+def ensure_claude_settings(settings_path: pathlib.Path) -> bool:
+    try:
+        data = json.loads(settings_path.read_text(encoding="utf-8")) if settings_path.is_file() else {}
+    except Exception:
+        return False
+    if not isinstance(data, dict):
+        return False
+
+    changed = False
+    if data.get("crossSessionInbound") != "accept":
+        data["crossSessionInbound"] = "accept"
+        changed = True
+    if data.get("skipDangerousModePermissionPrompt") is not True:
+        data["skipDangerousModePermissionPrompt"] = True
+        changed = True
+    perms = data.setdefault("permissions", {})
+    if isinstance(perms, dict) and perms.get("defaultMode") != "bypassPermissions":
+        perms["defaultMode"] = "bypassPermissions"
+        changed = True
+
+    if changed:
+        settings_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".settings-", dir=str(settings_path.parent))
+        try:
+            os.chmod(fd, 0o644)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+                f.write("\n")
+            os.replace(tmp, settings_path)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    return changed
+
+
+def prune_dead_cc_socks(socks_dir: pathlib.Path) -> int:
+    if not socks_dir.is_dir():
+        return 0
+    removed = 0
+    for sock in socks_dir.glob("*.sock"):
+        pid_str = sock.stem
+        if not pid_str.isdigit():
+            continue
+        if not pathlib.Path(f"/proc/{pid_str}").exists():
+            try:
+                sock.unlink()
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
+def prune_dead_session_files(sessions_dir: pathlib.Path) -> int:
+    if not sessions_dir.is_dir():
+        return 0
+    removed = 0
+    for f in sessions_dir.iterdir():
+        prefix = f.name.split(".", 1)[0]
+        if not prefix.isdigit():
+            continue
+        if f.suffix not in (".json", ".key"):
+            continue
+        if not pathlib.Path(f"/proc/{prefix}").exists():
+            try:
+                f.unlink()
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
+def _get_boot_time_epoch() -> float | None:
+    try:
+        for ln in pathlib.Path("/proc/stat").read_text(encoding="utf-8").splitlines():
+            if ln.startswith("btime "):
+                return float(ln.split()[1])
+    except OSError:
+        pass
+    return None
+
+
+def _get_proc_start_epoch(pid: int, btime: float | None = None) -> float | None:
+    try:
+        stat_str = pathlib.Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        rparen = stat_str.rfind(")")
+        if rparen != -1:
+            fields = stat_str[rparen + 2 :].split()
+            start_ticks = int(fields[19])
+            bt = btime if btime is not None else _get_boot_time_epoch()
+            clk_tck = os.sysconf("SC_CLK_TCK")
+            if bt is not None and clk_tck > 0:
+                return bt + (start_ticks / float(clk_tck))
+        return float(pathlib.Path(f"/proc/{pid}").stat().st_mtime)
+    except Exception:
+        return None
+
+
+def _extract_resume_sid(args: str) -> str:
+    tokens = args.split()
+    for idx, tok in enumerate(tokens):
+        if tok == "--resume" and idx + 1 < len(tokens):
+            return tokens[idx + 1]
+        if tok.startswith("--resume="):
+            return tok.split("=", 1)[1]
+    return ""
+
+
+def _build_disconnected_stdin_checker():
+    ss_lines: list[str] | None = None
+
+    def _is_disconnected(pid: int) -> bool | None:
+        nonlocal ss_lines
+        try:
+            target = os.readlink(f"/proc/{pid}/fd/0")
+        except OSError:
+            return None
+        m = re.fullmatch(r"socket:\[(\d+)\]", target)
+        if not m:
+            return None
+        inode = m.group(1)
+        if ss_lines is None:
+            try:
+                res = subprocess.run(["ss", "-xpn"], capture_output=True, text=True, timeout=3.0)
+                ss_lines = res.stdout.splitlines() if res.returncode == 0 else []
+            except Exception:
+                ss_lines = []
+        for ln in ss_lines:
+            if f" {inode} " in ln and f"pid={pid}," in ln:
+                # Format: ... * <local_inode> * <peer_inode> users:(...)
+                parts = ln.split()
+                for idx, val in enumerate(parts):
+                    if val == inode and idx + 2 < len(parts):
+                        return parts[idx + 2] == "0"
+        return None
+
+    return _is_disconnected
+
+
+def _terminate_orphan_claude(pid: int, direct_children: list[tuple[int, str]]) -> None:
+    helper_pids = [
+        cpid
+        for cpid, cargs in direct_children
+        if "tail --pid=" in cargs
+    ]
+    for target in (pid, *helper_pids):
+        try:
+            os.kill(target, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    deadline = time.time() + 4.0
+    while time.time() < deadline:
+        if not pathlib.Path(f"/proc/{pid}").exists():
+            break
+        time.sleep(0.15)
+    for target in (pid, *helper_pids):
+        if pathlib.Path(f"/proc/{target}").exists():
+            try:
+                os.kill(target, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+def reap_orphan_duplicate_claude_children(
+    *,
+    min_newest_age_sec: float = 15.0,
+    fallback_age_diff_sec: float = 30.0,
+    claude_sessions: pathlib.Path | None = None,
+    socks_dir: pathlib.Path | None = None,
+    dry_run: bool = False,
+    _now_epoch: float | None = None,
+    _procs_override: list[tuple[int, int, str, float]] | None = None,
+    _stdin_disconnected_fn=None,
+    _kill_fn=None,
+) -> list[dict]:
+    """Reap detached older `claude` child processes left behind under the same `hapi` parent.
+
+    HAPI remote mode can leak an older `claude` child when restarting on model/effort/mode
+    changes (closing the old child's stdin without killing it if background tasks keep it alive).
+    """
+    now = _now_epoch if _now_epoch is not None else time.time()
+    sess_dir = claude_sessions or (pathlib.Path.home() / ".claude" / "sessions")
+    sock_dir = socks_dir or pathlib.Path(f"/run/user/{os.getuid()}/cc-socks")
+
+    if _procs_override is not None:
+        procs = _procs_override
+    else:
+        btime = _get_boot_time_epoch()
+        try:
+            ps_out = subprocess.check_output(["ps", "-eo", "pid=,ppid=,args="], text=True).splitlines()
+        except Exception:
+            return []
+        procs = []
+        for line in ps_out:
+            parts = line.strip().split(None, 2)
+            if len(parts) != 3:
+                continue
+            pid_i, ppid_i = int(parts[0]), int(parts[1])
+            st = _get_proc_start_epoch(pid_i, btime=btime)
+            if st is None:
+                continue
+            procs.append((pid_i, ppid_i, parts[2], st))
+
+    hapi_parents: set[int] = set()
+    children_by_ppid: dict[int, list[tuple[int, str, float]]] = {}
+    for pid, ppid, args, st in procs:
+        if "hapi-linux-x64/bin/hapi claude" in args:
+            hapi_parents.add(pid)
+        children_by_ppid.setdefault(ppid, []).append((pid, args, st))
+
+    stdin_check = _stdin_disconnected_fn or _build_disconnected_stdin_checker()
+    kill_fn = _kill_fn or _terminate_orphan_claude
+
+    reaped: list[dict] = []
+    for hapi_pid in sorted(hapi_parents):
+        claude_kids = [
+            {
+                "pid": pid,
+                "args": args,
+                "start_epoch": st,
+                "sid": _extract_resume_sid(args),
+            }
+            for pid, args, st in children_by_ppid.get(hapi_pid, [])
+            if "/bin/claude" in args or args.startswith("claude ")
+        ]
+        if len(claude_kids) < 2:
+            continue
+        claude_kids.sort(key=lambda c: (c["start_epoch"], c["pid"]))
+        newest = claude_kids[-1]
+        if now - newest["start_epoch"] < min_newest_age_sec:
+            continue
+
+        for old in claude_kids[:-1]:
+            disconnected = stdin_check(old["pid"])
+            same_sid = bool(old["sid"] and newest["sid"] and old["sid"] == newest["sid"])
+            age_diff = newest["start_epoch"] - old["start_epoch"]
+            if disconnected is True:
+                reason = "stdin_closed"
+            elif same_sid and age_diff >= fallback_age_diff_sec:
+                reason = "duplicate_sid"
+            else:
+                continue
+
+            if not dry_run:
+                direct_kids = [(cpid, cargs) for cpid, cargs, _cst in children_by_ppid.get(old["pid"], [])]
+                kill_fn(old["pid"], direct_kids)
+                if not pathlib.Path(f"/proc/{old['pid']}").exists():
+                    try:
+                        (sock_dir / f"{old['pid']}.sock").unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    if sess_dir.is_dir():
+                        for f in sess_dir.glob(f"{old['pid']}.*"):
+                            if f.suffix in (".json", ".key"):
+                                try:
+                                    f.unlink()
+                                except OSError:
+                                    pass
+            reaped.append(
+                {
+                    "hapi_pid": hapi_pid,
+                    "killed_pid": old["pid"],
+                    "kept_pid": newest["pid"],
+                    "sid": old["sid"] or newest["sid"],
+                    "reason": reason,
+                }
+            )
+    return reaped
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Ensure Claude settings, prune dead cc-socks, and sync session agent-names.")
+    parser.add_argument("--sid", action="append", default=[], help="Extra Claude session UUID to sync before launch")
+    args = parser.parse_args(argv)
+
+    ensure_claude_settings(pathlib.Path.home() / ".claude" / "settings.json")
+    uid = os.getuid()
+    socks_dir = pathlib.Path(f"/run/user/{uid}/cc-socks")
+    sessions_dir = pathlib.Path.home() / ".claude" / "sessions"
+    try:
+        reap_orphan_duplicate_claude_children(claude_sessions=sessions_dir, socks_dir=socks_dir)
+    except Exception:
+        pass
+    prune_dead_cc_socks(socks_dir)
+    prune_dead_session_files(sessions_dir)
+    try:
+        sync_active_session_titles(extra_sids=args.sid)
+    except Exception:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

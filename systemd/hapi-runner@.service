@@ -1,0 +1,16 @@
+[Unit]
+Description=HAPI Runner (%i)
+After=hapi-hub.service
+Wants=hapi-hub.service
+
+[Service]
+EnvironmentFile=-%h/.config/hapi-autoswitch.env
+Environment=HAPI_HOME=%h/.hapi-runners/%i
+Environment=HAPI_HOSTNAME=%H-%i
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/bin/hapi-token-runner %i
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

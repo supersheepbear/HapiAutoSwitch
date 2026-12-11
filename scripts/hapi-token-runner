@@ -1,0 +1,84 @@
+#!/bin/sh
+# Run a HAPI runner with CLI_API_TOKEN from ~/.hapi/settings.json and CLAUDE_CODE_OAUTH_TOKEN from ~/.config/claude-tokens/<account>.token.
+set -eu
+
+if [ "$#" -ne 1 ]; then
+    echo "Usage: hapi-token-runner <account-name>" >&2
+    exit 2
+fi
+
+account="$1"
+token_file="${HOME}/.config/claude-tokens/${account}.token"
+settings_file="${HOME}/.hapi/settings.json"
+
+if [ ! -f "$token_file" ]; then
+    echo "Missing token file: $token_file" >&2
+    exit 1
+fi
+if [ ! -f "$settings_file" ]; then
+    echo "Missing HAPI settings: $settings_file" >&2
+    exit 1
+fi
+
+cli_token="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["cliApiToken"])' "$settings_file")"
+oauth_token="$(tr -d '\r\n' < "$token_file")"
+
+export CLI_API_TOKEN="$cli_token"
+export CLAUDE_CODE_OAUTH_TOKEN="$oauth_token"
+export HAPI_API_URL="${HAPI_API_URL:-http://127.0.0.1:3001}"
+unset cli_token oauth_token
+
+ensure_bin="${HAPI_ENSURE_SETTINGS_BIN:-$(dirname "$0")/hapi-ensure-settings}"
+if [ -x "$ensure_bin" ]; then
+    "$ensure_bin" || true
+fi
+
+python3 - "${HAPI_HOME:-${HOME}/.hapi}" <<'PY'
+import pathlib, sys
+
+hapi_home = pathlib.Path(sys.argv[1])
+lock_file = hapi_home / "runner.state.json.lock"
+if not lock_file.exists():
+    raise SystemExit(0)
+
+btime = None
+try:
+    for line in pathlib.Path("/proc/stat").read_text(encoding="utf-8").splitlines():
+        if line.startswith("btime "):
+            btime = int(line.split()[1])
+            break
+except Exception as exc:
+    print(f"WARN: failed reading /proc/stat btime: {exc}", file=sys.stderr)
+
+stale = False
+reason = ""
+try:
+    mtime = lock_file.stat().st_mtime
+    if btime is not None and mtime < btime:
+        stale = True
+        reason = "lock older than boot time"
+    else:
+        raw = lock_file.read_text(encoding="utf-8", errors="ignore").strip()
+        pid = int(raw) if raw.isdigit() else None
+        if pid is None:
+            stale = True
+            reason = f"invalid pid in lock: {raw!r}"
+        else:
+            cmd_path = pathlib.Path(f"/proc/{pid}/cmdline")
+            if not cmd_path.exists():
+                stale = True
+                reason = f"pid {pid} not running"
+            else:
+                cmd = cmd_path.read_bytes().replace(b"\x00", b" ").decode("utf-8", "ignore")
+                if "hapi" not in cmd:
+                    stale = True
+                    reason = f"pid {pid} cmdline mismatch ({cmd[:60]})"
+except Exception as exc:
+    print(f"WARN: stale lock check error for {lock_file}: {exc}", file=sys.stderr)
+
+if stale:
+    lock_file.unlink(missing_ok=True)
+    print(f"Removed stale HAPI runner lock {lock_file}: {reason}", file=sys.stderr)
+PY
+
+exec "${HOME}/.local/bin/hapi" runner start-sync --workspace-root "${HOME}"

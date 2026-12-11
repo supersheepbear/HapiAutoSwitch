@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodically sync Claude /rename titles into HAPI Hub
+
+[Timer]
+OnBootSec=15s
+OnUnitActiveSec=30s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Sync Claude CLI /rename titles into HAPI Hub via its HTTP API."""
+from __future__ import annotations
+
+import glob
+import json
+import os
+import pathlib
+import sqlite3
+import tempfile
+import urllib.request
+
+CLAUDE_PROJECTS = pathlib.Path.home() / ".claude" / "projects"
+CLAUDE_SESSIONS = pathlib.Path.home() / ".claude" / "sessions"
+HAPI_DIR = pathlib.Path.home() / ".hapi"
+HAPI_DB = HAPI_DIR / "hapi.db"
+HAPI_SETTINGS = HAPI_DIR / "settings.json"
+STATE_PATH = HAPI_DIR / "synced-titles.json"
+HAPI_URL = os.environ.get("HAPI_API_URL", "http://127.0.0.1:3001").rstrip("/")
+
+
+def collect_fast_titles() -> dict[str, str]:
+    titles: dict[str, str] = {}
+
+    for path_str in glob.glob(str(CLAUDE_PROJECTS / "*" / "*" / "custom-title.json")):
+        p = pathlib.Path(path_str)
+        sid = p.parent.name
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        title = data.get("customTitle")
+        if isinstance(title, str) and title.strip():
+            titles[sid] = title.strip()
+
+    for path_str in glob.glob(str(CLAUDE_SESSIONS / "*.json")):
+        p = pathlib.Path(path_str)
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if data.get("nameSource") != "user":
+            continue
+        sid = data.get("sessionId")
+        title = data.get("name")
+        if isinstance(sid, str) and isinstance(title, str) and sid and title.strip():
+            titles[sid] = title.strip()
+
+    return titles
+
+
+def lookup_jsonl_tail_title(claude_sid: str) -> str | None:
+    matches = glob.glob(str(CLAUDE_PROJECTS / "*" / f"{claude_sid}.jsonl"))
+    if not matches:
+        return None
+    p = pathlib.Path(matches[0])
+    try:
+        size = p.stat().st_size
+        with p.open("rb") as f:
+            if size > 262144:
+                f.seek(size - 262144)
+            chunk = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return None
+
+    found: str | None = None
+    for line in chunk.splitlines():
+        if '"custom-title"' not in line:
+            continue
+        try:
+            d = json.loads(line)
+        except Exception:
+            continue
+        if d.get("type") == "custom-title" and d.get("sessionId") == claude_sid:
+            t = d.get("customTitle")
+            if isinstance(t, str) and t.strip():
+                found = t.strip()
+    return found
+
+
+def load_state() -> dict[str, str]:
+    if not STATE_PATH.is_file():
+        return {}
+    try:
+        data = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_state(state: dict[str, str]) -> None:
+    STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".synced-titles-", dir=str(STATE_PATH.parent))
+    try:
+        os.chmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=2, ensure_ascii=False, sort_keys=True)
+            f.write("\n")
+        os.replace(tmp_name, STATE_PATH)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def get_jwt() -> str:
+    cli_token = json.loads(HAPI_SETTINGS.read_text(encoding="utf-8"))["cliApiToken"]
+    req = urllib.request.Request(
+        f"{HAPI_URL}/api/auth",
+        data=json.dumps({"accessToken": cli_token}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return json.loads(resp.read().decode("utf-8"))["token"]
+
+
+def patch_session_title(jwt: str, hapi_sid: str, title: str) -> None:
+    req = urllib.request.Request(
+        f"{HAPI_URL}/api/sessions/{hapi_sid}",
+        data=json.dumps({"name": title, "titleLocked": True}).encode("utf-8"),
+        headers={"Authorization": f"Bearer {jwt}", "Content-Type": "application/json"},
+        method="PATCH",
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        resp.read()
+
+
+def main() -> None:
+    if not HAPI_DB.is_file() or not HAPI_SETTINGS.is_file():
+        return
+
+    fast_titles = collect_fast_titles()
+    state = load_state()
+
+    conn = sqlite3.connect(f"file:{HAPI_DB}?mode=ro", uri=True, timeout=5.0)
+    try:
+        rows = conn.execute("SELECT id, metadata FROM sessions").fetchall()
+    finally:
+        conn.close()
+
+    to_patch: list[tuple[str, str]] = []
+    state_dirty = False
+
+    for hapi_sid, raw_meta in rows:
+        try:
+            meta = json.loads(raw_meta) if raw_meta else {}
+        except Exception:
+            continue
+        claude_sid = meta.get("claudeSessionId")
+        if not isinstance(claude_sid, str) or not claude_sid:
+            continue
+
+        title = fast_titles.get(claude_sid)
+        if not title and hapi_sid not in state and not meta.get("name"):
+            title = lookup_jsonl_tail_title(claude_sid)
+        if not title:
+            continue
+
+        current_name = meta.get("name")
+        if state.get(hapi_sid) != title:
+            if current_name != title:
+                to_patch.append((hapi_sid, title))
+            else:
+                state[hapi_sid] = title
+                state_dirty = True
+
+    if to_patch:
+        jwt = get_jwt()
+        for hapi_sid, title in to_patch:
+            patch_session_title(jwt, hapi_sid, title)
+            state[hapi_sid] = title
+            state_dirty = True
+        print(f"hapi-sync-titles: updated {len(to_patch)} session(s)")
+
+    if state_dirty:
+        save_state(state)
+
+
+if __name__ == "__main__":
+    main()

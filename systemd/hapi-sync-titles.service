@@ -1,0 +1,8 @@
+[Unit]
+Description=Sync Claude /rename titles into HAPI Hub
+After=hapi-hub.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=-%h/.config/hapi-autoswitch.env
+ExecStart=%h/.local/bin/hapi-sync-titles

@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""Auto-resume previously running HAPI Claude sessions in Zellij after a reboot/power loss."""
+from __future__ import annotations
+
+import argparse
+import datetime
+import importlib.machinery
+import importlib.util
+import json
+import pathlib
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
+HAPI_SWAP_PATH = SCRIPT_DIR / "hapi-swap"
+HAPI_AUTO_PATH = SCRIPT_DIR / "hapi-auto-switch"
+HAPI_DIR = pathlib.Path.home() / ".hapi"
+LOG_PATH = HAPI_DIR / "logs" / "boot-resume.log"
+
+
+def load_module(name: str, path: pathlib.Path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def log_line(msg: str) -> None:
+    LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    line = f"[{ts}] {msg}"
+    print(line, flush=True)
+    try:
+        with LOG_PATH.open("a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+def wait_for_prereqs(swap_mod, timeout_s: float = 90.0) -> bool:
+    """Wait until external Anthropic DNS and authenticated HAPI Hub `/api/sessions` (HTTP 200) are ready."""
+    deadline = time.time() + timeout_s
+    dns_ok = False
+    hub_ok = False
+    while time.time() < deadline:
+        if not dns_ok:
+            try:
+                socket.getaddrinfo("api.anthropic.com", 443)
+                dns_ok = True
+            except OSError:
+                pass
+        if not hub_ok:
+            try:
+                jwt = swap_mod.get_hapi_jwt()
+                if jwt:
+                    req = urllib.request.Request(
+                        f"{swap_mod.HAPI_URL}/api/sessions",
+                        headers={"Authorization": f"Bearer {jwt}"},
+                    )
+                    with urllib.request.urlopen(req, timeout=3) as resp:
+                        if resp.status == 200:
+                            hub_ok = True
+            except Exception:
+                pass
+        if dns_ok and hub_ok:
+            return True
+        time.sleep(1.5)
+    return False
+
+
+def pick_account_for_boot(
+    saved_acct: str,
+    accounts: list[tuple[str, str]],
+    auto_mod,
+    buckets_by_acct: dict[str, list[dict]],
+    state: dict,
+    now_sec: float,
+) -> tuple[str, bool]:
+    """Return `(account_name, has_quota_ok)` preferring healthy saved account, then best healthy alternative."""
+    names = [name for name, _ in accounts]
+    if saved_acct in names:
+        exhausted, _ = auto_mod.is_account_exhausted(
+            saved_acct, buckets_by_acct.get(saved_acct, []), state, now_sec
+        )
+        rem = auto_mod.min_remaining_pct(buckets_by_acct.get(saved_acct, []))
+        if not exhausted and rem >= auto_mod.MIN_TARGET_REMAINING_PCT:
+            return (saved_acct, True)
+    alt = auto_mod.pick_best_account(accounts, saved_acct, buckets_by_acct, state, now_sec)
+    if alt:
+        return (alt, True)
+    fallback = saved_acct if saved_acct in names else names[0]
+    return (fallback, False)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="开机自动恢复断电/重启前运行中的 HAPI Claude 会话")
+    parser.add_argument("--force", action="store_true", help="即使当前 restored_boot 已匹配也尝试恢复未运行会话")
+    parser.add_argument("--dry-run", action="store_true", help="无副作用预览将会恢复的会话")
+    args = parser.parse_args()
+
+    swap_mod = load_module("hapi_swap_boot", HAPI_SWAP_PATH)
+    auto_mod = load_module("hapi_auto_boot", HAPI_AUTO_PATH)
+
+    if args.dry_run:
+        saved = swap_mod.load_boot_resume_data()
+        saved_sessions = saved.get("sessions") or []
+        if not saved_sessions:
+            print("[DRY-RUN] 快照为空，无需恢复")
+            return 0
+        cur_boot = swap_mod.get_boot_id()
+        restored_boot = saved.get("restored_boot", saved.get("boot_id"))
+        if not args.force and restored_boot == cur_boot:
+            print("[DRY-RUN] 当前 boot 已恢复完成，无需操作")
+            return 0
+        accounts = swap_mod.load_accounts()
+        if not accounts:
+            print("[DRY-RUN] 未找到任何账号 token", file=sys.stderr)
+            return 1
+        running = swap_mod.scan_running_sessions(accounts)
+        running_sids = {s.get("claude_sid") for s in running if s.get("claude_sid")}
+        now_sec = time.time()
+        buckets_by_acct = auto_mod.collect_quota_buckets(accounts, int(now_sec * 1000))
+        state = auto_mod.load_state()
+        for s in saved_sessions:
+            csid = s.get("claude_sid")
+            if not csid or csid in running_sids:
+                continue
+            target_acct, quota_ok = pick_account_for_boot(
+                str(s.get("account") or ""), accounts, auto_mod, buckets_by_acct, state, now_sec
+            )
+            tab_name = str(s.get("tab_name") or s.get("title") or csid[:8])
+            note = "" if quota_ok else " (注意: 所有账号目前均受限)"
+            print(
+                f"[DRY-RUN] 将恢复 {s.get('title', csid[:8])} ({csid[:8]}) -> {target_acct} @ tab '{tab_name}'{note}"
+            )
+        return 0
+
+    with swap_mod.with_ops_lock(blocking=True):
+        saved = swap_mod.load_boot_resume_data()
+        saved_sessions = saved.get("sessions") or []
+        if not saved_sessions:
+            return 0
+
+        cur_boot = swap_mod.get_boot_id()
+        restored_boot = saved.get("restored_boot", saved.get("boot_id"))
+        if not args.force and restored_boot == cur_boot:
+            return 0
+
+        accounts = swap_mod.load_accounts()
+        if not accounts:
+            log_line("SKIP: 未找到可用账号 token")
+            return 1
+
+        if not wait_for_prereqs(swap_mod, timeout_s=90.0):
+            log_line("ERROR: DNS 或 HAPI Hub 在 90s 内未就绪，保留待恢复列表等待重试")
+            return 1
+
+        ensure_bin = SCRIPT_DIR / "hapi-ensure-settings"
+        if ensure_bin.is_file():
+            subprocess.run([str(ensure_bin)], check=False)
+
+        running = swap_mod.scan_running_sessions(accounts)
+        running_sids = {s.get("claude_sid") for s in running if s.get("claude_sid")}
+        to_restore = [
+            s for s in saved_sessions
+            if s.get("claude_sid") and s["claude_sid"] not in running_sids
+        ]
+
+        if not to_restore:
+            saved["boot_id"] = cur_boot
+            saved["restored_boot"] = cur_boot
+            saved["empty_since"] = None
+            saved["updated_at"] = time.time()
+            swap_mod.save_boot_resume_data(saved)
+            return 0
+
+        now_sec = time.time()
+        buckets_by_acct = auto_mod.collect_quota_buckets(accounts, int(now_sec * 1000))
+        state = auto_mod.load_state()
+        known_pids: set[int] = set()
+        for p in swap_mod.CLAUDE_SESSIONS.glob("*.json"):
+            try:
+                d = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(d.get("pid"), int):
+                    known_pids.add(d["pid"])
+            except Exception:
+                pass
+
+        plan: list[tuple[dict, str, str]] = []
+        for s in to_restore:
+            target_acct, quota_ok = pick_account_for_boot(
+                str(s.get("account") or ""),
+                accounts,
+                auto_mod,
+                buckets_by_acct,
+                state,
+                now_sec,
+            )
+            if not quota_ok:
+                log_line(f"WARN: 所有账号均受限，{s.get('title', s['claude_sid'][:8])} 暂以 {target_acct} 启动")
+            tab_name = str(s.get("tab_name") or s.get("title") or s["claude_sid"][:8])
+            plan.append((s, target_acct, tab_name))
+
+        jwt = swap_mod.get_hapi_jwt()
+        failed: list[str] = []
+        pane_by_sid: dict[str, str] = {}
+        with swap_mod.with_zellij_client("main"):
+            for s, target_acct, tab_name in plan:
+                cwd = str(s.get("cwd") or str(pathlib.Path.home()))
+                if not pathlib.Path(cwd).is_dir():
+                    cwd = str(pathlib.Path.home())
+                log_line(f"启动恢复: {s.get('title', tab_name)} ({s['claude_sid'][:8]}) -> {target_acct} @ tab '{tab_name}'")
+                pane_id = swap_mod.launch_in_zellij(
+                    tab_name,
+                    cwd,
+                    target_acct,
+                    s["claude_sid"],
+                    session_name="main",
+                    preferred_title=s.get("title"),
+                )
+                pane_by_sid[s["claude_sid"]] = pane_id
+
+            time.sleep(3.0)
+            new_pids = swap_mod.wait_for_batch_ready(
+                [(s["claude_sid"], pane_by_sid[s["claude_sid"]]) for s, _acct, _tab in plan],
+                known_pids,
+                timeout_s=45.0,
+                session_name="main",
+                starting_mode="remote",
+                jwt=jwt,
+            )
+
+            for s, target_acct, tab_name in plan:
+                csid = s["claude_sid"]
+                new_pid = new_pids.get(csid)
+                if new_pid is None:
+                    failed.append(f"{s.get('title', tab_name)} ({csid[:8]}) 启动超时")
+                    continue
+                ok = swap_mod.send_continue_message(
+                    jwt,
+                    pane_by_sid[csid],
+                    csid,
+                    "服务器已重启并自动恢复会话，请继续",
+                    new_pid=new_pid,
+                    session_name="main",
+                )
+                if ok:
+                    s["account"] = target_acct
+                    s["tab_name"] = tab_name
+                    log_line(f"已恢复并确认送达继续指令: {s.get('title', tab_name)} -> {target_acct}")
+                else:
+                    failed.append(f"{s.get('title', tab_name)} ({csid[:8]}) 继续指令未确认送达")
+
+        saved["boot_id"] = cur_boot
+        saved["empty_since"] = None
+        saved["updated_at"] = time.time()
+        if not failed:
+            saved["restored_boot"] = cur_boot
+        swap_mod.save_boot_resume_data(saved)
+
+        if failed:
+            log_line(f"ERROR: 部分会话未完成恢复（保留 restored_boot 待重试）: {'; '.join(failed)}")
+            return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

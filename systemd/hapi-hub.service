@@ -1,0 +1,19 @@
+[Unit]
+Description=HAPI Hub (Agent web UI)
+After=default.target
+
+[Service]
+EnvironmentFile=-%h/.config/hapi-autoswitch.env
+Environment=HAPI_HOME=%h/.hapi
+Environment=HAPI_LISTEN_HOST=127.0.0.1
+Environment=HAPI_LISTEN_PORT=3001
+Environment=HAPI_ANDROID_PUSH=false
+Environment=HAPI_IOS_PUSH=false
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStartPre=/bin/sh -c 'if [ "${HAPI_LISTEN_HOST:-127.0.0.1}" != "127.0.0.1" ] && [ "${HAPI_LISTEN_HOST}" != "0.0.0.0" ]; then for i in $(seq 1 30); do ip -4 addr show | grep -q "${HAPI_LISTEN_HOST}" && exit 0; sleep 1; done; fi; exit 0'
+ExecStart=%h/.local/bin/hapi hub
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

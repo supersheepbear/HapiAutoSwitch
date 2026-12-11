@@ -1,0 +1,10 @@
+[Unit]
+Description=Update HAPI when idle
+After=default.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=-%h/.config/hapi-autoswitch.env
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/bin/hapi-autoupdate
+TimeoutStartSec=15min

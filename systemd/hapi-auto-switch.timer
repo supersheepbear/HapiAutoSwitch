@@ -1,0 +1,10 @@
+[Unit]
+Description=Check HAPI Claude quota every 20s for auto-switch
+
+[Timer]
+OnBootSec=20s
+OnUnitActiveSec=20s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -eu
+systemctl --user disable --now hapi-auto-switch.timer
+"$(dirname "$0")/hapi-auto-switch" --status

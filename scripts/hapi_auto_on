@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -eu
+systemctl --user daemon-reload
+systemctl --user enable --now hapi-auto-switch.timer
+systemctl --user start hapi-auto-switch.service
+"$(dirname "$0")/hapi-auto-switch" --status

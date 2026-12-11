@@ -1,0 +1,597 @@
+#!/usr/bin/env python3
+"""Auto-switch HAPI Claude sessions when the current account hits its 5h/7d limit."""
+from __future__ import annotations
+
+import argparse
+import datetime
+import fcntl
+import glob
+import importlib.machinery
+import importlib.util
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+import time
+
+SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
+HAPI_SWAP_PATH = SCRIPT_DIR / "hapi-swap"
+HAPI_DIR = pathlib.Path.home() / ".hapi"
+RUNNERS_DIR = pathlib.Path.home() / ".hapi-runners"
+CLAUDE_PROJECTS = pathlib.Path.home() / ".claude" / "projects"
+STATE_PATH = HAPI_DIR / "auto-switch-state.json"
+KEEPALIVE_PATH = HAPI_DIR / "flight-keepalive.json"
+LOCK_PATH = HAPI_DIR / "locks" / "auto-switch.lock"
+LOG_PATH = HAPI_DIR / "logs" / "auto-switch.log"
+
+COOLDOWN_SEC = 120
+REVIVE_COOLDOWN_SEC = 180
+JSONL_EXHAUST_HOLD_SEC = 900
+SKIP_LOG_INTERVAL_SEC = 900
+MIN_TARGET_REMAINING_PCT = 5
+
+
+def load_hapi_swap():
+    loader = importlib.machinery.SourceFileLoader("hapi_swap_mod", str(HAPI_SWAP_PATH))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def log_line(msg: str) -> None:
+    LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    line = f"[{ts}] {msg}"
+    print(line)
+    try:
+        with LOG_PATH.open("a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+def load_state() -> dict:
+    if not STATE_PATH.is_file():
+        return {}
+    try:
+        data = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_state(state: dict) -> None:
+    STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".auto-switch-", dir=str(STATE_PATH.parent))
+    try:
+        os.chmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=2, ensure_ascii=False, sort_keys=True)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, STATE_PATH)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _parse_updated_at_ms(data: dict, fallback_mtime: float) -> float:
+    raw = data.get("updatedAt")
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    if isinstance(raw, str) and raw.strip():
+        try:
+            return datetime.datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp() * 1000.0
+        except Exception:
+            pass
+    return fallback_mtime * 1000.0
+
+
+def collect_quota_buckets(accounts: list[tuple[str, str]], now_ms: int) -> dict[str, list[dict]]:
+    """Map account_name -> newest active (non-expired) quota bucket per window."""
+    hash_to_acct = {h: name for name, h in accounts}
+    latest_by_key: dict[tuple[str, str], tuple[float, float, dict]] = {}
+
+    quota_globs = [
+        str(HAPI_DIR / "agent-quotas-live" / "claude-bucket-*.json"),
+        str(RUNNERS_DIR / "*" / "agent-quotas-live" / "claude-bucket-*.json"),
+    ]
+    for pattern in quota_globs:
+        for path_str in glob.glob(pattern):
+            p = pathlib.Path(path_str)
+            try:
+                st_mtime = p.stat().st_mtime
+                data = json.loads(p.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            acct_key = str(data.get("accountKey") or "")
+            if not acct_key.startswith("cred:"):
+                continue
+            cred_hash = acct_key.split(":", 1)[1]
+            acct_name = hash_to_acct.get(cred_hash)
+            if not acct_name:
+                continue
+            resets_at = int(data.get("resetsAt") or 0)
+            if resets_at and resets_at <= now_ms:
+                # Bucket already reset; ignore stale exhaustion
+                continue
+            win = str(data.get("window") or p.stem)
+            freshness = _parse_updated_at_ms(data, st_mtime)
+            key = (acct_name, win)
+            prev = latest_by_key.get(key)
+            if prev is None or (freshness, st_mtime) > (prev[0], prev[1]):
+                latest_by_key[key] = (freshness, st_mtime, data)
+
+    by_acct: dict[str, list[dict]] = {name: [] for name, _ in accounts}
+    for (acct_name, _win), (_f, _m, data) in sorted(latest_by_key.items()):
+        by_acct[acct_name].append(data)
+    return by_acct
+
+
+def _get_boot_time_epoch() -> float | None:
+    try:
+        for ln in pathlib.Path("/proc/stat").read_text(encoding="utf-8").splitlines():
+            if ln.startswith("btime "):
+                return float(ln.split()[1])
+    except Exception:
+        pass
+    return None
+
+
+def get_proc_start_iso(pid: int) -> str | None:
+    """Return exact process start timestamp in UTC ISO format via /proc/<pid>/stat field 22."""
+    try:
+        stat_str = pathlib.Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        rparen = stat_str.rfind(")")
+        if rparen != -1:
+            fields = stat_str[rparen + 2 :].split()
+            # Field 22 in /proc/pid/stat is index 19 after comm (field 2)
+            start_ticks = int(fields[19])
+            btime = _get_boot_time_epoch()
+            clk_tck = os.sysconf("SC_CLK_TCK")
+            if btime is not None and clk_tck > 0:
+                start_epoch = btime + (start_ticks / float(clk_tck))
+                return datetime.datetime.fromtimestamp(
+                    start_epoch, tz=datetime.timezone.utc
+                ).strftime("%Y-%m-%dT%H:%M:%S")
+        mtime = pathlib.Path(f"/proc/{pid}").stat().st_mtime
+        return datetime.datetime.fromtimestamp(mtime, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+    except Exception:
+        return None
+
+
+def session_hit_rate_limit_jsonl(claude_sid: str, hapi_pid: int) -> tuple[bool, str]:
+    """Check if the current process hit a rate_limit error in the tail of its JSONL."""
+    if not claude_sid:
+        return (False, "")
+    matches = glob.glob(str(CLAUDE_PROJECTS / "*" / f"{claude_sid}.jsonl"))
+    if not matches:
+        return (False, "")
+    p = pathlib.Path(matches[0])
+    start_iso = get_proc_start_iso(hapi_pid)
+    try:
+        size = p.stat().st_size
+        with p.open("rb") as f:
+            if size > 65536:
+                f.seek(size - 65536)
+            chunk = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return (False, "")
+
+    for line in reversed(chunk.splitlines()):
+        if "rate_limit" not in line and "hit your" not in line.lower():
+            continue
+        try:
+            d = json.loads(line)
+        except Exception:
+            continue
+        ts = str(d.get("timestamp") or "")
+        if start_iso and ts and ts < start_iso:
+            continue
+        if d.get("error") == "rate_limit" or (
+            d.get("isApiErrorMessage") is True
+            and "hit your" in json.dumps(d.get("message") or {}, ensure_ascii=False).lower()
+        ):
+            return (True, ts)
+    return (False, "")
+
+
+def is_account_exhausted(acct: str, buckets: list[dict], state: dict, now_sec: float) -> tuple[bool, str]:
+    for b in buckets:
+        rem = b.get("remainingPercent")
+        used = b.get("usedPercent")
+        if (rem is not None and rem <= 0) or (used is not None and used >= 100):
+            resets_at = int(b.get("resetsAt") or 0)
+            reset_str = (
+                datetime.datetime.fromtimestamp(resets_at / 1000).astimezone().strftime("%H:%M")
+                if resets_at
+                else "未知"
+            )
+            win = b.get("window") or "5h"
+            return (True, f"{win} 已满 (重置 {reset_str})")
+    hold_until = float((state.get("account_holds") or {}).get(acct) or 0)
+    if hold_until > now_sec:
+        reset_str = datetime.datetime.fromtimestamp(hold_until).astimezone().strftime("%H:%M")
+        return (True, f"近期撞限流冷却中 (至 {reset_str})")
+    return (False, "")
+
+
+def min_remaining_pct(buckets: list[dict]) -> float:
+    vals = [float(b["remainingPercent"]) for b in buckets if b.get("remainingPercent") is not None]
+    return min(vals) if vals else 100.0
+
+
+def pick_best_account(
+    accounts: list[tuple[str, str]],
+    current: str,
+    buckets_by_acct: dict[str, list[dict]],
+    state: dict,
+    now_sec: float,
+) -> str | None:
+    names = [name for name, _ in accounts]
+    cur_idx = names.index(current) if current in names else -1
+    ordered = [names[(cur_idx + 1 + offset) % len(names)] for offset in range(len(names))]
+
+    candidates: list[tuple[int, float, int, str]] = []
+    for pos, name in enumerate(ordered):
+        if name == current:
+            continue
+        acct_buckets = buckets_by_acct.get(name, [])
+        exhausted, _reason = is_account_exhausted(name, acct_buckets, state, now_sec)
+        if exhausted:
+            continue
+        rem = min_remaining_pct(acct_buckets)
+        if rem < MIN_TARGET_REMAINING_PCT:
+            continue
+        # Prefer known healthy buckets (>=50%) over unknown (no bucket file), then highest remaining
+        tier = 0 if (acct_buckets and rem >= 50.0) else 1
+        candidates.append((tier, -rem, pos, name))
+
+    if not candidates:
+        return None
+    candidates.sort()
+    return candidates[0][3]
+
+
+def print_status(
+    accounts: list[tuple[str, str]],
+    sessions: list[dict],
+    buckets_by_acct: dict[str, list[dict]],
+    state: dict,
+) -> None:
+    now_sec = time.time()
+    enabled = subprocess.run(
+        ["systemctl", "--user", "is-enabled", "--quiet", "hapi-auto-switch.timer"]
+    ).returncode == 0
+    active = subprocess.run(
+        ["systemctl", "--user", "is-active", "--quiet", "hapi-auto-switch.timer"]
+    ).returncode == 0
+    print(f"自动换号监控: {'已开启' if (enabled and active) else '未开启'} (enabled={enabled}, active={active})")
+
+    print("\n账号额度状态:")
+    for idx, (name, _) in enumerate(accounts, start=1):
+        buckets = buckets_by_acct.get(name, [])
+        exhausted, reason = is_account_exhausted(name, buckets, state, now_sec)
+        if exhausted:
+            status_txt = f"不可用 - {reason}"
+        elif buckets:
+            rem = min_remaining_pct(buckets)
+            if rem < MIN_TARGET_REMAINING_PCT:
+                status_txt = f"不切入 - 最低剩余 {rem:.0f}% (< {MIN_TARGET_REMAINING_PCT}%)"
+            else:
+                status_txt = f"可用 (最低剩余 {rem:.0f}%)"
+        else:
+            status_txt = "可用 (无近期限流告警)"
+        print(f"  {idx}) {name}: {status_txt}")
+
+    print("\n当前运行中的 HAPI 会话:")
+    if not sessions:
+        print("  (无)")
+    for idx, s in enumerate(sessions, start=1):
+        print(f"  {idx}) {s['title']}  [{s['account']}]  sid={s['claude_sid'][:8]}")
+
+    if LOG_PATH.is_file():
+        lines = LOG_PATH.read_text(encoding="utf-8", errors="replace").splitlines()[-5:]
+        if lines:
+            print("\n最近自动换号日志:")
+            for l in lines:
+                print(" ", l)
+
+    if KEEPALIVE_PATH.is_file():
+        try:
+            ka = json.loads(KEEPALIVE_PATH.read_text(encoding="utf-8"))
+            until_ep = float(ka.get("until_epoch") or 0)
+            rem_h = (until_ep - now_sec) / 3600.0
+            if rem_h > 0:
+                until_str = datetime.datetime.fromtimestamp(until_ep).astimezone().strftime("%Y-%m-%d %H:%M")
+                titles = ", ".join(s.get("title") or s.get("claude_sid", "")[:8] for s in (ka.get("sessions") or []))
+                print(f"\n保活窗口: 已开启至 {until_str} (剩余 {rem_h:.1f}h) -> [{titles}]")
+        except Exception:
+            pass
+
+
+def check_and_revive_keepalive(
+    mod,
+    accounts: list[tuple[str, str]],
+    sessions: list[dict],
+    buckets_by_acct: dict[str, list[dict]],
+    state: dict,
+    now_sec: float,
+) -> list[dict]:
+    """Revive any missing keepalive target sessions onto an available quota account while window is active."""
+    if not KEEPALIVE_PATH.is_file():
+        return sessions
+    try:
+        ka = json.loads(KEEPALIVE_PATH.read_text(encoding="utf-8"))
+        until_ep = float(ka.get("until_epoch") or 0)
+    except Exception:
+        return sessions
+
+    if now_sec >= until_ep:
+        KEEPALIVE_PATH.unlink(missing_ok=True)
+        log_line("INFO: 保活窗口已到期，自动关闭 keepalive")
+        return sessions
+
+    targets = ka.get("sessions") or []
+    running_sids = {s.get("claude_sid") for s in sessions if s.get("claude_sid")}
+    last_revives = state.setdefault("last_revives", {})
+    last_skip_logs = state.setdefault("last_skip_logs", {})
+    missing = [
+        t for t in targets
+        if t.get("claude_sid")
+        and t["claude_sid"] not in running_sids
+        and now_sec - float(last_revives.get(t["claude_sid"]) or 0) >= REVIVE_COOLDOWN_SEC
+    ]
+    if not missing:
+        return sessions
+
+    target_acct = pick_best_account(accounts, "", buckets_by_acct, state, now_sec)
+    if not target_acct:
+        if now_sec - float(last_skip_logs.get("_keepalive") or 0) >= SKIP_LOG_INTERVAL_SEC:
+            names = ", ".join(t.get("title") or t["claude_sid"][:8] for t in missing)
+            log_line(f"WAIT: 保活会话 [{names}] 已退出但当前无可用额度账号，等待额度恢复")
+            last_skip_logs["_keepalive"] = now_sec
+            save_state(state)
+        return sessions
+
+    known_pids: set[int] = set()
+    for p in mod.CLAUDE_SESSIONS.glob("*.json"):
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(d.get("pid"), int):
+                known_pids.add(d["pid"])
+        except Exception:
+            pass
+
+    jwt = mod.get_hapi_jwt()
+    pane_by_sid: dict[str, str] = {}
+    revived_any = False
+    with mod.with_zellij_client("main"):
+        for t in missing:
+            csid = t["claude_sid"]
+            tab_name = str(t.get("tab_name") or t.get("title") or csid[:8])
+            cwd = str(t.get("cwd") or str(pathlib.Path.home()))
+            if not pathlib.Path(cwd).is_dir():
+                cwd = str(pathlib.Path.home())
+            log_line(f"KEEPALIVE 拉起已退出会话: {t.get('title', tab_name)} ({csid[:8]}) -> {target_acct}")
+            pane_by_sid[csid] = mod.launch_in_zellij(
+                tab_name,
+                cwd,
+                target_acct,
+                csid,
+                session_name="main",
+                preferred_title=t.get("title"),
+            )
+
+        time.sleep(3.0)
+        new_pids = mod.wait_for_batch_ready(
+            [(t["claude_sid"], pane_by_sid[t["claude_sid"]]) for t in missing],
+            known_pids,
+            timeout_s=45.0,
+            session_name="main",
+            starting_mode="remote",
+            jwt=jwt,
+        )
+        for t in missing:
+            csid = t["claude_sid"]
+            new_pid = new_pids.get(csid)
+            if new_pid is None:
+                log_line(f"ERROR: keepalive 启动超时: {t.get('title', csid[:8])}")
+                last_revives[csid] = time.time()
+                continue
+            ok = mod.send_continue_message(
+                jwt,
+                pane_by_sid[csid],
+                csid,
+                "保活监控检测到会话退出，已自动恢复到可用额度账号，请继续",
+                new_pid=new_pid,
+                session_name="main",
+            )
+            last_revives[csid] = time.time()
+            if ok:
+                revived_any = True
+                log_line(f"KEEPALIVE 已恢复并确认送达: {t.get('title', csid[:8])} -> {target_acct}")
+            else:
+                log_line(f"ERROR: keepalive 继续消息未确认送达: {t.get('title', csid[:8])}")
+    save_state(state)
+    if revived_any:
+        sessions = mod.scan_running_sessions(accounts)
+        try:
+            mod.update_boot_resume_snapshot(accounts, sessions, allow_clear_empty=False)
+        except Exception:
+            pass
+    return sessions
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="HAPI 5h 满额自动换号监控")
+    parser.add_argument("--status", action="store_true", help="查看监控状态和各账号限流状态")
+    parser.add_argument("--dry-run", action="store_true", help="只检查并打印将会执行的切换，不实际切换")
+    args = parser.parse_args()
+
+    mod = load_hapi_swap()
+    accounts = mod.load_accounts()
+    if not accounts:
+        return 1
+
+    now_sec = time.time()
+    now_ms = int(now_sec * 1000)
+    buckets_by_acct = collect_quota_buckets(accounts, now_ms)
+    sessions = mod.scan_running_sessions(accounts)
+    state = load_state()
+
+    if args.status:
+        print_status(accounts, sessions, buckets_by_acct, state)
+        return 0
+
+    if args.dry_run:
+        to_switch_preview: dict[str, list[tuple[dict, str]]] = {}
+        for s in sessions:
+            acct = s["account"]
+            exhausted, reason = is_account_exhausted(acct, buckets_by_acct.get(acct, []), state, now_sec)
+            if not exhausted:
+                hit, hit_ts = session_hit_rate_limit_jsonl(s["claude_sid"], s["hapi_pid"])
+                if hit:
+                    exhausted = True
+                    reason = f"JSONL 命中限流 ({hit_ts})"
+            if not exhausted:
+                continue
+            last_ts = float((state.get("last_swaps") or {}).get(s["claude_sid"]) or 0)
+            if now_sec - last_ts < COOLDOWN_SEC:
+                continue
+            to_switch_preview.setdefault(acct, []).append((s, reason))
+        for src_acct, items in to_switch_preview.items():
+            target_acct = pick_best_account(accounts, src_acct, buckets_by_acct, state, now_sec)
+            if not target_acct:
+                print(f"[DRY-RUN] SKIP: {src_acct} 已满额，且当前没有其他可用账号，保持现状不换号")
+            else:
+                names = ", ".join(s["title"] for s, _ in items)
+                reasons = "; ".join(sorted({r for _, r in items}))
+                print(f"[DRY-RUN] 检测到 {src_acct} ({reasons}) -> 将批量切换 [{names}] 到 {target_acct}")
+        return 0
+
+    with mod.with_ops_lock(blocking=False) as got_lock:
+        if not got_lock:
+            return 0
+
+        ensure_mod = mod._load_ensure_mod()
+        if ensure_mod is not None:
+            try:
+                reaped = ensure_mod.reap_orphan_duplicate_claude_children()
+                for item in reaped:
+                    log_line(
+                        f"CLEANUP: 清理同一 hapi(pid={item['hapi_pid']}) 下的重复孤儿 claude 进程 "
+                        f"pid={item['killed_pid']} (sid={str(item.get('sid') or '')[:8]}, "
+                        f"保留最新 pid={item['kept_pid']}, 原因={item['reason']})"
+                    )
+            except Exception:
+                pass
+
+        ensure_bin = SCRIPT_DIR / "hapi-ensure-settings"
+        if ensure_bin.is_file():
+            subprocess.run([str(ensure_bin)], check=False)
+
+        now_sec = time.time()
+        buckets_by_acct = collect_quota_buckets(accounts, int(now_sec * 1000))
+        sessions = mod.scan_running_sessions(accounts)
+        state = load_state()
+        sessions = check_and_revive_keepalive(mod, accounts, sessions, buckets_by_acct, state, now_sec)
+        try:
+            mod.update_boot_resume_snapshot(accounts, sessions, allow_clear_empty=True)
+        except Exception:
+            pass
+
+        if not sessions:
+            return 0
+
+        # Re-read state under ops lock
+        state = load_state()
+        holds = state.setdefault("account_holds", {})
+        last_swaps = state.setdefault("last_swaps", {})
+        last_skip_logs = state.setdefault("last_skip_logs", {})
+        state_dirty = False
+
+        # Warn once per cooldown if any live session still runs with a derived ListAgents name
+        for s in sessions:
+            cpid = s.get("claude_pid")
+            csid = s.get("claude_sid") or ""
+            if not cpid or not csid:
+                continue
+            meta_file = mod.CLAUDE_SESSIONS / f"{cpid}.json"
+            if meta_file.is_file():
+                try:
+                    m = json.loads(meta_file.read_text(encoding="utf-8"))
+                except Exception:
+                    m = {}
+                warn_key = f"derived:{csid}:{cpid}"
+                if m.get("nameSource") == "derived" and now_sec - float(last_skip_logs.get(warn_key) or 0) >= SKIP_LOG_INTERVAL_SEC:
+                    log_line(
+                        f"WARN: 会话 {s['title']} (pid={cpid}) 当前 ListAgents 名称仍为随机代号 {m.get('name')}；"
+                        f"磁盘 agent-name 已同步，下次重启/切号或执行 /rename {s['title']} 后生效"
+                    )
+                    last_skip_logs[warn_key] = now_sec
+                    state_dirty = True
+
+        # Detect any newly hit JSONL rate-limit on active sessions
+        to_switch_by_acct: dict[str, list[tuple[dict, str]]] = {}
+        for s in sessions:
+            acct = s["account"]
+            exhausted, reason = is_account_exhausted(acct, buckets_by_acct.get(acct, []), state, now_sec)
+            if not exhausted:
+                hit, hit_ts = session_hit_rate_limit_jsonl(s["claude_sid"], s["hapi_pid"])
+                if hit:
+                    holds[acct] = now_sec + JSONL_EXHAUST_HOLD_SEC
+                    state_dirty = True
+                    exhausted = True
+                    reason = f"JSONL 命中限流 ({hit_ts})"
+            if not exhausted:
+                continue
+
+            last_ts = float(last_swaps.get(s["claude_sid"]) or 0)
+            if now_sec - last_ts < COOLDOWN_SEC:
+                continue
+            if mod.is_session_busy_local(s):
+                log_line(f"DEFER: {s['title']} 正在同步执行本地工具调用，延后到下轮空闲再切换")
+                continue
+            to_switch_by_acct.setdefault(acct, []).append((s, reason))
+
+        if state_dirty:
+            save_state(state)
+
+        if not to_switch_by_acct:
+            return 0
+
+        for src_acct, items in to_switch_by_acct.items():
+            target_acct = pick_best_account(accounts, src_acct, buckets_by_acct, state, now_sec)
+            if not target_acct:
+                if now_sec - float(last_skip_logs.get(src_acct) or 0) >= SKIP_LOG_INTERVAL_SEC:
+                    log_line(f"SKIP: {src_acct} 已满额，但当前没有其他可用账号，保持现状不换号")
+                    last_skip_logs[src_acct] = now_sec
+                    save_state(state)
+                continue
+
+            batch_sids = ",".join(s["claude_sid"] for s, _ in items)
+            names = ", ".join(s["title"] for s, _ in items)
+            reasons = "; ".join(sorted({r for _, r in items}))
+
+            log_line(f"检测到 {src_acct} 限流 ({reasons}) -> 批量切换 [{names}] 到 {target_acct}")
+            res = subprocess.run([str(HAPI_SWAP_PATH), batch_sids, target_acct])
+            if res.returncode == 0:
+                for s, _ in items:
+                    last_swaps[s["claude_sid"]] = time.time()
+                save_state(state)
+            else:
+                log_line(f"ERROR: hapi-swap 返回退出码 {res.returncode}")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

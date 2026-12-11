@@ -1,0 +1,121 @@
+#!/bin/sh
+# Launch `hapi claude` connected to the Tailscale HAPI Hub (:3001) with one of the saved long-lived tokens.
+# Usage:
+#   hapi-claude [--pick] [account] [claude args...]
+set -eu
+
+pick_mode=0
+if [ "${1:-}" = "--pick" ]; then
+    pick_mode=1
+    shift
+fi
+
+account="${HAPI_DEFAULT_ACCOUNT:-}"
+if [ "$pick_mode" -eq 1 ]; then
+    set -- "$@"
+    tokens_dir="${HOME}/.config/claude-tokens"
+    i=0
+    names=""
+    echo "选择要使用的 Claude 长效账号:" >&2
+    for f in "$tokens_dir"/*.token; do
+        [ -f "$f" ] || continue
+        name="$(basename "$f" .token)"
+        i=$((i + 1))
+        echo "  $i) $name" >&2
+        names="$names
+$name"
+    done
+    [ "$i" -gt 0 ] || { echo "未找到 ~/.config/claude-tokens/*.token" >&2; exit 1; }
+    printf "输入编号或名字 [默认 1]: " >&2
+    read -r choice || true
+    choice="${choice:-1}"
+    case "$choice" in
+        *[!0-9]*|"")
+            account="$choice"
+            ;;
+        *)
+            account="$(printf '%s\n' "$names" | sed -n "$((choice + 1))p")"
+            [ -n "$account" ] || { echo "编号超出范围: $choice" >&2; exit 1; }
+            ;;
+    esac
+elif [ "$#" -ge 1 ]; then
+    case "$1" in
+        -*)
+            ;;
+        *)
+            if [ -f "${HOME}/.config/claude-tokens/$1.token" ]; then
+                account="$1"
+                shift
+            fi
+            ;;
+    esac
+fi
+
+token_file="${HOME}/.config/claude-tokens/${account}.token"
+if [ ! -f "$token_file" ]; then
+    echo "Missing token file: $token_file" >&2
+    exit 1
+fi
+
+if [ -z "$account" ]; then
+    first_tok="$(ls "${HOME}/.config/claude-tokens"/*.token 2>/dev/null | sort | head -n 1 || true)"
+    [ -n "$first_tok" ] || { echo "No token found in ~/.config/claude-tokens/*.token" >&2; exit 1; }
+    account="$(basename "$first_tok" .token)"
+fi
+if [ "$account" = "${HAPI_PRIMARY_ACCOUNT:-default}" ]; then
+    export HAPI_HOME="${HOME}/.hapi"
+else
+    export HAPI_HOME="${HOME}/.hapi-runners/${account}"
+    mkdir -p "$HAPI_HOME"
+    chmod 700 "$HAPI_HOME"
+    export CLI_API_TOKEN="$(python3 -c 'import json, os; print(json.load(open(os.path.expanduser("~/.hapi/settings.json")))["cliApiToken"])')"
+fi
+export HAPI_API_URL="${HAPI_API_URL:-http://127.0.0.1:3001}"
+export CLAUDE_CODE_OAUTH_TOKEN="$(tr -d '\r\n' < "$token_file")"
+
+resume_sid=""
+prev_flag=""
+for arg in "$@"; do
+    case "$prev_flag" in
+        --resume|-r|--session-id)
+            resume_sid="$arg"
+            prev_flag=""
+            continue
+            ;;
+    esac
+    case "$arg" in
+        --resume|-r|--session-id)
+            prev_flag="$arg"
+            ;;
+        --resume=*)
+            resume_sid="${arg#--resume=}"
+            ;;
+        --session-id=*)
+            resume_sid="${arg#--session-id=}"
+            ;;
+    esac
+done
+
+ensure_bin="$(dirname "$0")/hapi-ensure-settings"
+if [ -x "$ensure_bin" ]; then
+    if [ -n "$resume_sid" ]; then
+        "$ensure_bin" --sid "$resume_sid" || true
+    else
+        "$ensure_bin" || true
+    fi
+fi
+
+has_perm=0
+for arg in "$@"; do
+    case "$arg" in
+        --yolo|--permission-mode|--permission-mode=*)
+            has_perm=1
+            break
+            ;;
+    esac
+done
+if [ "$has_perm" -eq 0 ]; then
+    set -- --yolo "$@"
+fi
+
+exec "${HOME}/.local/bin/hapi" claude "$@"

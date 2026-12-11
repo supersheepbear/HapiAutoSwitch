@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -eu
+echo "URL: ${HAPI_API_URL:-http://127.0.0.1:3001}"
+python3 -c 'import json, os; print("Token:", json.load(open(os.path.expanduser("~/.hapi/settings.json")))["cliApiToken"])'

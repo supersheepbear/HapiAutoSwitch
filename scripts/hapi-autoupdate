@@ -1,0 +1,39 @@
+#!/bin/sh
+# Daily @twsxtd/hapi update when no active hapi agent sessions are running.
+set -eu
+
+PKG="@twsxtd/hapi"
+SERVICES="${HAPI_SERVICES:-hapi-hub.service}"
+
+current="$("${HOME}/.local/bin/hapi" --version 2>/dev/null | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
+latest="$(npm view "$PKG" version 2>/dev/null | tr -d '\r\n' || true)"
+
+if [ -z "$latest" ]; then
+    echo "hapi-autoupdate: failed to query npm registry; skipping"
+    exit 0
+fi
+
+if [ "$current" = "$latest" ]; then
+    echo "hapi-autoupdate: already at latest ($latest)"
+    exit 0
+fi
+
+active_sessions="$(pgrep -f '/bin/hapi (claude|codex|opencode|gemini|agy|cursor|grok|kimi|pi|dsh)' 2>/dev/null | wc -l || echo 0)"
+if [ "$active_sessions" -gt 0 ] && [ "${FORCE:-0}" != "1" ]; then
+    echo "hapi-autoupdate: skipped ($active_sessions active hapi agent session(s))"
+    exit 0
+fi
+
+if [ -n "${DRY_RUN:-}" ]; then
+    echo "hapi-autoupdate: idle, would update $current -> $latest and restart services"
+    exit 0
+fi
+
+echo "hapi-autoupdate: updating $PKG ($current -> $latest)"
+npm install -g "${PKG}@latest"
+
+for svc in $SERVICES; do
+    if systemctl --user is-active --quiet "$svc"; then
+        systemctl --user restart "$svc"
+    fi
+done
